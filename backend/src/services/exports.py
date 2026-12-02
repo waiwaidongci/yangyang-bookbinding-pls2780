@@ -7,6 +7,7 @@ from src.domain.contract import RESOURCE
 from src.enums import Verdict
 from src.errors import Problem
 from src.models import reviews, runs
+from src.services import authorizations as authorization_service
 
 
 def publication(run_id):
@@ -14,6 +15,10 @@ def publication(run_id):
         run = runs.retrieve(conn, run_id)
         if run is None:
             raise Problem(404, "run_missing", "Run was not found.")
+        # A run that fit or was accepted against a withdrawn lot must not be
+        # re-issued.  The frozen conclusion/errors stay available via the
+        # read-only handover receipt endpoint.
+        authorization_service.ensure_issuable(conn, run)
         review = reviews.retrieve(conn, run_id)
     if review is None or review["verdict"] != Verdict.APPROVE:
         raise Problem(409, "release_not_approved", "Publication requires reviewer approval.")

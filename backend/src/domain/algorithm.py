@@ -14,6 +14,7 @@ def _matrix(rows, fields):
 
 
 def _split(rows):
+    """Whole-lot, supplier-quartile holdout used by the original acceptance design."""
     suppliers = defaultdict(set)
     owner_by_lot = {}
     for row in rows:
@@ -27,11 +28,45 @@ def _split(rows):
     held_out = {lot for lots in suppliers.values() for lot in sorted(lots)[::4] if len(lots) > 1}
     if not held_out:
         raise ValueError("At least one supplier must contribute more than one lot.")
-    return np.array([row["lot"] in held_out for row in rows]), sorted(held_out)
+    return np.array([row["lot"] in held_out for row in rows]), sorted(held_out), "supplier_quartile"
 
 
-def evaluate(rows, params):
-    test, lots = _split(rows)
+def _split_inherited(rows, holdout_lots):
+    """Keep the originally accepted holdout lots fixed across a withdrawal retrain."""
+    wanted = list(dict.fromkeys(holdout_lots or []))
+    if not wanted:
+        raise ValueError("At least one original holdout board lot must remain authorized.")
+    present = {row["lot"] for row in rows}
+    unknown = [lot for lot in wanted if lot not in present]
+    if unknown:
+        raise ValueError("Inherited holdout lots are missing from the observations: " + ", ".join(unknown))
+    held_out = set(wanted)
+    return np.array([row["lot"] in held_out for row in rows]), sorted(held_out), "inherited_original_holdout"
+
+
+def _lot_metrics(rows, predicted, responses, test, lots):
+    """Per-whole-lot mean absolute error for both binding responses."""
+    metrics = []
+    supplier_by_lot = {row["lot"]: row["supplier"] for row in rows}
+    lot_index = np.array([row["lot"] for row in rows])
+    for lot in lots:
+        mask = test & (lot_index == lot)
+        error = np.abs(predicted[mask] - responses[mask]).mean(axis=0)
+        metrics.append({
+            "lot": lot,
+            "supplier": supplier_by_lot.get(lot),
+            "coupons": int(mask.sum()),
+            "holdout_gap_mae_mm": round(float(error[0]), 6),
+            "holdout_rebound_mae_deg": round(float(error[1]), 6),
+        })
+    return metrics
+
+
+def evaluate(rows, params, holdout_lots=None):
+    if holdout_lots is not None:
+        test, lots, split_mode = _split_inherited(rows, holdout_lots)
+    else:
+        test, lots, split_mode = _split(rows)
     measurements, responses = _matrix(rows, MEASUREMENTS), _matrix(rows, RESPONSES)
     train_x, train_y = measurements[~test], responses[~test]
     if len(train_x) < 8 or int(test.sum()) < 6:
@@ -48,6 +83,7 @@ def evaluate(rows, params):
     train_min, train_max = train_x.min(axis=0), train_x.max(axis=0)
     outside = ((measurements < train_min) | (measurements > train_max)).any(axis=1)
     error = np.abs(predicted[test] - responses[test]).mean(axis=0)
+    lot_metrics = _lot_metrics(rows, predicted, responses, test, lots)
     records = []
     for index, row in enumerate(rows):
         gap, rebound = predicted[index]
@@ -62,8 +98,9 @@ def evaluate(rows, params):
     return {
         "metrics": {"holdout_gap_mae_mm": round(float(error[0]), 6),
                     "holdout_rebound_mae_deg": round(float(error[1]), 6)},
+        "lot_metrics": lot_metrics,
         "diagnostics": {"fit_coupons": len(train_x), "holdout_coupons": int(test.sum()), "holdout_lots": lots,
-                        "components": params.components, "fields": list(MEASUREMENTS),
+                        "split_mode": split_mode, "components": params.components, "fields": list(MEASUREMENTS),
                         "rotations": model.x_rotations_.round(8).tolist()},
         "records": records,
     }

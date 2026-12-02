@@ -6,12 +6,13 @@ from psycopg.types.json import Jsonb
 SUMMARY = "id, dataset_id, parameters, state, attempts, created_at, finished_at, failure"
 
 
-def enqueue(conn, data, actor, key):
+def enqueue(conn, data, actor, key, lineage=None):
     params = Jsonb(data.parameters.model_dump())
+    lineage_payload = Jsonb(lineage) if lineage is not None else None
     created = conn.execute(
-        f"""INSERT INTO runs(id,dataset_id,parameters,created_by,request_key)
-        VALUES (%s,%s,%s,%s,%s) ON CONFLICT(created_by,request_key) DO NOTHING RETURNING {SUMMARY}""",
-        (uuid4(), data.dataset_id, params, actor, key),
+        f"""INSERT INTO runs(id,dataset_id,parameters,created_by,request_key,lineage)
+        VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT(created_by,request_key) DO NOTHING RETURNING {SUMMARY}""",
+        (uuid4(), data.dataset_id, params, actor, key, lineage_payload),
     ).fetchone()
     if created:
         return created, True

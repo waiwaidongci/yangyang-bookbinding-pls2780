@@ -53,6 +53,20 @@ curl --fail http://127.0.0.1:18303/api/auth/login \
 
 模拟样本来自 12 个批次，每批 15 个纸板样块。用默认组件数核验整批隔离，打乱样块次序后比较预测，复制测量列核查秩不足，提交零容量或超出批次总量的容量核对份数。
 
+## 授权撤回与重训恢复
+
+供应商撤回某纸板批次（`lot`）的量测授权后，合规流程在同一套 API 内闭环（分析员或审核员均可登记撤回，读者只读）：
+
+1. 登记撤回：`POST /api/authorizations/withdraw`，请求体含 `lot`（必填，`A-Za-z0-9._-`）、可选 `supplier` 与 `reason`。等价路径还有 `POST /api/withdrawals`、`POST /api/authorizations`、`POST /api/lot-authorizations/withdraw`、`POST /api/lots/{lot}/withdraw`（路径带 `lot`，体可只给 `supplier`/`reason`）。重复登记同一 `lot` 幂等返回 `already_withdrawn`；未知批次返回 `404 lot_not_found`。
+2. 立即停发：每个成功作业按批次记录拟合/验收角色（`run_batch_usage`，迁移 `002_authorization.sql`）。凡用过撤回批拟合或验收的作业，其 `GET /api/runs/{id}/release`、`/release.csv` 与 `/release/cover-board-coupons` 一律返回 `409 authorization_withdrawn`；已算完的旧作业不会因撤回而补发。
+3. 清除受限数据、保留交接回读：撤回事务删除所有数据集 `rows` 中该 `lot` 的原始量测（并重算输入 SHA-256 与行数），同时清除所有作业报告 `artifact.records` 中该批的逐样预测；冻结的 `handoff` 放行结论与 `metrics` 整体验收误差不动。已发交接单改由 `GET /api/runs/{id}/handover` 回读原放行结论（审核结论、门槛、`observed`、`eligible`、动作）、两项整体 MAE、逐留出批误差与当前 `issuance` 状态；别名 `/api/runs/{id}/receipt`、`/api/runs/{id}/handover-receipt`、`/api/handovers/{run_id}`、`/api/handover-orders/{run_id}` 指向同一回执。
+4. 用其余授权批重训：`POST /api/runs/{original_run_id}/retrain`（可选体 `{"parameters": {"components": 1..3}}`）自动把撤回后的观测复制为新数据集，沿用原组件数，并把“仍有授权的原留出批”按原顺序固定为留出集（报告 `diagnostics.split_mode = inherited_original_holdout`，`holdout_lots` 即幸存原留出批）。也可走原提交口 `POST /api/runs`，在顶层传 `holdout_lots` 与 `baseline_run_id` 达到同样效果。
+5. 连续性双门槛：新作业报告新增 `continuity`，除原放行门槛 `holdout_gap_mae_mm <= 0.70` 外，每个幸存原留出批的缝隙 MAE（`holdout_gap_mae_mm`）与回弹 MAE（`holdout_rebound_mae_deg`）都必须不高于原版同批值（逐项 `gap_not_higher`、`rebound_not_higher`，比较基于六位小数报告值并带 `1e-9` 舍入容差）。任一不满足时 `handoff.eligible` 被折叠为 `false`，审核员 `PUT /api/runs/{new_id}/review` 批准会得到 `409 continuity_not_met`，发单不恢复。
+6. 恢复发单：新版同时过原门槛与逐批连续性后，由审核员照常 `PUT /api/runs/{new_id}/review` 写入 `approve`，`/release` 与容量切样计划即恢复 200；新作业的批次使用记录不再包含已撤回批。
+7. 留出批撤完即停：当原版全部留出批都已撤回，重训返回 `409 holdout_exhausted`（无验收集可比较），`GET /api/issuance/overview` 的 `holdout_exhausted_run_ids` 与 `suspended_run_ids` 汇总停发范围，系统不再恢复发单。
+
+查询入口：`GET /api/authorizations`（`limit`/`offset` 分页）、`GET /api/authorizations/lots/{lot}`（含 `used_by_runs`）、`GET /api/issuance/overview`。流程与数值规则分别在 `backend/src/services/authorizations.py`、`backend/src/routes/authorizations.py`、`backend/src/domain/continuity.py`，显式留出拆分与逐批 MAE 在 `backend/src/domain/algorithm.py`；`backend/tests/test_authorization_domain.py` 用固定种子样例覆盖拆分、连续性通过/失败与耗尽情形（`pytest -q backend/tests`）。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -74,10 +88,10 @@ curl --fail http://127.0.0.1:18303/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛、授权撤回后的逐批连续性规则和样本。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；授权撤回编排见 `routes/authorizations.py` 与 `services/authorizations.py`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
-- `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
+- `backend/migrations/` 保存数据库约束（`002_authorization.sql` 增加撤回记录、作业批次使用与重训谱系）。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
 本地开发使用 Python 3.11.2，容器构建时验证补丁版本。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
 

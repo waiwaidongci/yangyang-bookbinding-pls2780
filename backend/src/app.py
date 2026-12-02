@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, authorizations, datasets, reviews, runs
 from src.security import require
 
 
@@ -39,7 +39,7 @@ app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.
 configure_errors(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router, authorizations.router):
     app.include_router(router, prefix="/api")
 
 
@@ -60,6 +60,24 @@ def workflow():
         "observation": contract.Observation.model_json_schema(),
         "parameters": contract.Parameters.model_json_schema(),
         "handoff_rule": decision.RULE, "handoff_route": "/api/runs/{run_id}/release/cover-board-coupons",
+        "authorization": {
+            "withdraw_route": "POST /api/authorizations/withdraw",
+            "withdraw_aliases": ["POST /api/withdrawals", "POST /api/authorizations",
+                                 "POST /api/lot-authorizations/withdraw", "POST /api/lots/{lot}/withdraw"],
+            "list_route": "GET /api/authorizations",
+            "status_route": "GET /api/authorizations/lots/{lot}",
+            "overview_route": "GET /api/issuance/overview",
+            "handover_readback_route": "GET /api/runs/{run_id}/handover",
+            "retrain_route": "POST /api/runs/{run_id}/retrain",
+            "stop_rule": "Any run that fit on or was accepted against a withdrawn lot stops issuance immediately; "
+                         "already computed runs cannot be re-issued; the handover receipt keeps the original "
+                         "conclusion and aggregate MAE while the withdrawn raw measurements and per-sample "
+                         "predictions are purged.",
+            "resume_rule": "Retrain on the remaining authorized fit lots with the surviving original holdout lots "
+                           "fixed; the new version must meet holdout_gap_mae_mm <= 0.70 and each surviving holdout "
+                           "lot's gap MAE and rebound MAE must be no higher than the original run.",
+            "exhausted_rule": "When every original holdout lot is withdrawn, retrain is refused and issuance stays stopped.",
+        },
     }
 
 

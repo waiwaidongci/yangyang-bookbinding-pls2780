@@ -24,8 +24,21 @@ def decide(run_id, actor_id, data):
             raise Problem(409, "review_finalized", "This run already has a final review.")
         if run["state"] != RunState.SUCCEEDED:
             raise Problem(409, "run_not_complete", "Review requires a successful run.")
-        if data.verdict == Verdict.APPROVE and not run["report"]["handoff"]["eligible"]:
-            raise Problem(409, "gate_not_met", "The reported value did not meet the handoff rule.")
+        if data.verdict == Verdict.APPROVE:
+            report = run["report"]
+            if not report["handoff"]["eligible"]:
+                continuity = report.get("continuity")
+                if continuity is not None and not continuity.get("eligible"):
+                    failed_lots = [item["lot"] for item in continuity.get("lots", []) if not (
+                        item.get("gap_not_higher") and item.get("rebound_not_higher")
+                    )]
+                    raise Problem(
+                        409, "continuity_not_met",
+                        "Retrained version is not no-worse than the original on every surviving "
+                        f"holdout lot (failed lots: {', '.join(failed_lots) or 'unknown'}); issuance stays suspended.",
+                        extra={"continuity": continuity},
+                    )
+                raise Problem(409, "gate_not_met", "The reported value did not meet the handoff rule.")
         review = reviews.create(conn, run_id, actor_id, data)
         audit.record(conn, actor_id, "review.finalized", run_id, {"verdict": data.verdict.value})
         return review
